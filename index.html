@@ -112,6 +112,27 @@
     font-size: 14px;
     opacity: 0.55;
   }
+
+  #multiplayer {
+    max-width: 680px;
+    width: min(86vw, 680px);
+    margin-top: 18px;
+    padding: 14px;
+    box-sizing: border-box;
+    background: #333;
+    border-radius: 8px;
+    text-align: center;
+  }
+  #roomCode { font-weight: bold; letter-spacing: 2px; }
+  #roomInput {
+    padding: 11px;
+    font-size: 18px;
+    width: 150px;
+    border-radius: 6px;
+    border: none;
+    text-transform: uppercase;
+  }
+  #mpStatus { margin-top: 10px; min-height: 22px; }
 </style>
 </head>
 <body>
@@ -122,6 +143,17 @@
 
 <div id="controls">
   <button onclick="resetGame()">New Game</button>
+</div>
+
+
+<div id="multiplayer">
+  <div><strong>2-Player Multiplayer</strong></div>
+  <div style="margin-top:10px;">
+    <button id="createGameBtn">Create Game</button>
+    <input id="roomInput" maxlength="6" placeholder="Game code">
+    <button id="joinGameBtn">Join Game</button>
+  </div>
+  <div id="mpStatus">Not connected to a multiplayer game.</div>
 </div>
 
 <script>
@@ -413,9 +445,6 @@ function makeMove(fr, fc, tr, tc) {
   board[tr][tc] = board[fr][fc];
   board[fr][fc] = ".";
 
-  // Standard-style promotion: automatically promote to a queen.
-  if (board[tr][tc] === "P" && tr === 7) board[tr][tc] = "Q";
-  if (board[tr][tc] === "p" && tr === 0) board[tr][tc] = "q";
 }
 
 function canSwitchWithRook(color, kr, kc, rr, rc) {
@@ -442,6 +471,7 @@ function switchKingRook(kr, kc, rr, rc) {
 }
 
 function handleSquareClick(r, c) {
+  if (window.mpCanMove && !window.mpCanMove(turn)) return;
   if (gameOver) return;
 
   const piece = board[r][c];
@@ -469,6 +499,7 @@ function handleSquareClick(r, c) {
     makeMove(sr,sc,r,c);
     selected = null;
     finishTurn();
+    if (window.mpAfterMove) window.mpAfterMove();
     return;
   }
 
@@ -481,6 +512,7 @@ function handleSquareClick(r, c) {
     switchKingRook(sr,sc,r,c);
     selected = null;
     finishTurn();
+    if (window.mpAfterMove) window.mpAfterMove();
     return;
   }
 
@@ -529,10 +561,14 @@ function render() {
   if (selected) selectedMoves = legalMoves(selected[0], selected[1]);
 
   const checkedKing = isInCheck(turn) ? findKing(turn) : null;
+  // Black gets the same board from the opposite perspective.
+  // We reverse the display order only; logical board coordinates stay unchanged.
+  const blackPerspective = window.mpPlayerColor === "b";
+  const rowOrder = blackPerspective ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+  const colOrder = blackPerspective ? [7,6,5,4,3,2,1,0] : [0,1,2,3,4,5,6,7];
 
-  for (let displayR = 7; displayR >= 0; displayR--) {
-    for (let c = 0; c < 8; c++) {
-      const r = displayR;
+  for (const r of rowOrder) {
+    for (const c of colOrder) {
       const sq = document.createElement("div");
       sq.className = "square " + ((r+c)%2 === 0 ? "light" : "dark");
 
@@ -617,6 +653,146 @@ const pieceSpriteNames = {
 };
 
 resetGame();
+</script>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+  import { getDatabase, ref, set, get, onValue, runTransaction } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyD6GEdRFQiF19VFbbhaR0X85N1idudat5s",
+    authDomain: "chess-outpost-variant.firebaseapp.com",
+    projectId: "chess-outpost-variant",
+    storageBucket: "chess-outpost-variant.firebasestorage.app",
+    messagingSenderId: "166754302372",
+    appId: "1:166754302372:web:672deede61c982e59ce931",
+    measurementId: "G-KDYRDYTQKB"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getDatabase(app);
+  const mpStatus = document.getElementById("mpStatus");
+  const roomInput = document.getElementById("roomInput");
+  let roomCode = null;
+  let playerColor = null;
+  let listening = false;
+  let applyingRemote = false;
+
+  function setMpStatus(text) { mpStatus.textContent = text; }
+
+  function serializeState() {
+    return {
+      board: board,
+      turn: turn,
+      gameOver: gameOver,
+      switchUsed: switchUsed
+    };
+  }
+
+  function applyState(state) {
+    if (!state || !state.board) return;
+    applyingRemote = true;
+    board = state.board.map(row => [...row]);
+    turn = state.turn || "w";
+    gameOver = !!state.gameOver;
+    switchUsed = state.switchUsed || {w:false,b:false};
+    selected = null;
+    rightClickHighlights.clear();
+    const inCheck = isInCheck(turn);
+    if (gameOver) {
+      const moves = allLegalMoves(turn);
+      if (moves.length === 0 && inCheck) {
+        setStatus(`Checkmate! ${turn === "w" ? "Black" : "White"} wins!`);
+      } else {
+        setStatus("Stalemate.");
+      }
+    } else if (inCheck) {
+      setStatus(`${turn === "w" ? "White" : "Black"} is in check.`);
+    } else {
+      setStatus(`${turn === "w" ? "White" : "Black"} to move.`);
+    }
+    render();
+    applyingRemote = false;
+  }
+
+  async function saveState() {
+    if (!roomCode || applyingRemote) return;
+    await set(ref(db, `games/${roomCode}/state`), serializeState());
+  }
+
+  function listenToRoom(code) {
+    if (listening) return;
+    listening = true;
+    onValue(ref(db, `games/${code}/state`), snap => {
+      if (snap.exists()) applyState(snap.val());
+    });
+    onValue(ref(db, `games/${code}/players`), snap => {
+      const players = snap.val() || {};
+      if (players.white && players.black) {
+        setMpStatus(`Room ${code} • You are ${playerColor === "w" ? "White" : "Black"} • Both players connected`);
+      } else {
+        setMpStatus(`Room ${code} • You are ${playerColor === "w" ? "White" : "Black"} • Waiting for opponent...`);
+      }
+    });
+  }
+
+  function randomCode() {
+    return Math.floor(100000 + Math.random() * 900000).toString();
+  }
+
+  async function createGame() {
+    let code = randomCode();
+    let exists = (await get(ref(db, `games/${code}`))).exists();
+    while (exists) { code = randomCode(); exists = (await get(ref(db, `games/${code}`))).exists(); }
+    roomCode = code;
+    playerColor = "w";
+    window.mpPlayerColor = playerColor;
+    resetGame();
+    await set(ref(db, `games/${code}`), {
+      players: {white: true, black: false},
+      state: serializeState()
+    });
+    roomInput.value = code;
+    setMpStatus(`Room ${code} • You are White • Waiting for opponent...`);
+    listenToRoom(code);
+  }
+
+  async function joinGame() {
+    const code = roomInput.value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setMpStatus("Enter the 6-digit game code.");
+      return;
+    }
+    const gameRef = ref(db, `games/${code}`);
+    const snap = await get(gameRef);
+    if (!snap.exists()) {
+      setMpStatus("Game not found. Check the code.");
+      return;
+    }
+    const data = snap.val();
+    if (data.players && data.players.black) {
+      setMpStatus("That game already has two players.");
+      return;
+    }
+    roomCode = code;
+    playerColor = "b";
+    window.mpPlayerColor = playerColor;
+    await set(ref(db, `games/${code}/players/black`), true);
+    applyState(data.state);
+    setMpStatus(`Room ${code} • You are Black • Connected`);
+    listenToRoom(code);
+  }
+
+  document.getElementById("createGameBtn").addEventListener("click", createGame);
+  document.getElementById("joinGameBtn").addEventListener("click", joinGame);
+
+  window.mpCanMove = function(currentTurn) {
+    return !roomCode || playerColor === currentTurn;
+  };
+
+  window.mpAfterMove = async function() {
+    await saveState();
+  };
 </script>
 </body>
 </html>
